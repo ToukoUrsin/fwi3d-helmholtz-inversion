@@ -1,0 +1,19 @@
+{
+ "id": "toukoursin/3d-fwi-helmholtz-inversion-and-multigrid-fwi",
+ "title": "3D FWI - Helmholtz inversion and multigrid FWI",
+ "code_file": "notebook.ipynb",
+ "language": "python",
+ "kernel_type": "notebook",
+ "is_private": true,
+ "enable_gpu": true,
+ "enable_tpu": false,
+ "enable_internet": true,
+ "competition_sources": [
+  "three-dimensional-full-waveform-inversion-optimization"
+ ],
+ "dataset_sources": [
+  "toukoursin/seg-eage-overthrust-3d-50m"
+ ],
+ "kernel_sources": [],
+ "model_sources": []
+}
