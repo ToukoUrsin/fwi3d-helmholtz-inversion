@@ -3,7 +3,7 @@
 Entry for the Kaggle hackathon "Three-Dimensional Full Waveform Inversion Optimization".
 
 - **Part A.** The competition's two .bin files are one complex 10 Hz Helmholtz wavefield (401 x 401 x 93, 50 m) in the SEG/EAGE Overthrust model. Algebraic Helmholtz inversion recovers the velocity model in 5.6 s on a CPU: **MAE 14.1 m/s, SSIM 0.994**. The published starting model scores MAE 311.7.
-- **Part B.** 3D acoustic FWI from surface data in PyTorch on 2 x T4. L-BFGS with a fixed illumination + smoothing initial inverse Hessian reaches the final error of steepest descent 2.1x sooner and that of L-BFGS 2.6x sooner. It beats L-BFGS on another crop, on 10 dB noise and from a 1D start. Checkpointing cuts gradient memory 11.8x.
+- **Part B.** 3D acoustic FWI from surface data in PyTorch on 2 x T4. L-BFGS with a fixed illumination + smoothing initial inverse Hessian reaches the final error of steepest descent 2.1x sooner and that of L-BFGS 2.6x sooner on crop A, but at the full budget it only ties steepest descent (its error turns back up after 12 evaluations). With 12 evaluations it beats L-BFGS on another crop and from a 1D start. Gains are small (2-5% of MAE). Checkpointing cuts one shot's gradient memory 11.8x.
 
 Public notebook (runs everything, outputs included): https://www.kaggle.com/code/toukoursin/3d-fwi-helmholtz-inversion-and-multigrid-fwi
 Video: https://youtu.be/R0ANucvadlU
@@ -27,7 +27,7 @@ The competition data is not in this repo (the rules forbid redistribution).
   - Forward model: a second-order acoustic wave equation, 4th-order finite differences (conv3d) and damping layers.
   - Gradient: autograd adjoint with time checkpointing every 32 steps; shots split over 2 GPUs.
   - Optimizers: SD with line search, two-loop L-BFGS with Armijo backtracking, and ours (L-BFGS with H0 = G_sigma[ . / (I/max I + 0.1)]).
-  - Observed data are simulated on a 50 m grid and inverted on 100 m, so there is no inverse crime.
+  - Observed data are simulated on a 50 m grid and inverted on 100 m, which avoids the simplest inverse crime (same physics and wavelet, finer grid).
 
 ## Real vs synthetic, and limits
 All data are synthetic: the host's CBS wavefield and the public SEG/EAGE model. Part A needs the wavefield everywhere in the volume, which field data never give, and the clean result is partly an inverse crime. Part B gains are a few % of MAE per 8-minute run at 2 Hz, and the model error semi-converges (best at about 12 evaluations). See the writeup for the ablations and the negative results.
