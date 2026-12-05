@@ -6,7 +6,7 @@ Entry for the Kaggle hackathon "Three-Dimensional Full Waveform Inversion Optimi
 - **Part B.** 3D acoustic FWI from surface data in PyTorch on 2 x T4. L-BFGS with a fixed illumination + smoothing initial inverse Hessian reaches the final error of steepest descent 2.1x sooner and that of L-BFGS 2.6x sooner. It beats L-BFGS on another crop, on 10 dB noise and from a 1D start. Checkpointing cuts gradient memory 11.8x.
 
 Public notebook (runs everything, outputs included): https://www.kaggle.com/code/toukoursin/3d-fwi-helmholtz-inversion-and-multigrid-fwi
-Video: VIDEO_URL
+Video: https://youtu.be/R0ANucvadlU
 
 ## Files
 - `fwi3d_notebook.py`: the notebook source (percent format). `notebook.ipynb` is generated from it and is what runs on Kaggle.
