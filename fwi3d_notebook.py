@@ -1,5 +1,5 @@
 # %% [markdown]
-# # Exact velocity from the host's wavefield, and frequency-matched multigrid 3D FWI
+# # Exact velocity from the host's wavefield, and a faster preconditioned 3D FWI
 #
 # **What this notebook does (Run All reproduces every number in the writeup):**
 #
@@ -10,9 +10,11 @@
 #   MR elastography). We check the result against the public SEG/EAGE Overthrust model and measure how it breaks under noise.
 # * **Part B, the realistic case.** Surface shot gathers only. 3D acoustic time-domain FWI in PyTorch on two T4 GPUs,
 #   adjoint by automatic differentiation with time-chunk checkpointing. We compare two standard optimizers (steepest
-#   descent with line search, L-BFGS) with our schedule: low frequencies on a 200 m grid, then the full band on 100 m,
-#   with illumination-preconditioned, wavelength-smoothed, normalized heavy-ball steps (one gradient per iteration).
-#   Observed data are simulated on a finer 50 m / 3 ms grid to avoid the "inverse crime".
+#   descent with line search, L-BFGS) with ours: the same L-BFGS whose initial inverse Hessian is a fixed operator built
+#   once per inversion from one extra forward pass: divide by the source illumination (damped diagonal pseudo-Hessian)
+#   and smooth with a Gaussian of a quarter of the shortest wavelength. Ablations remove each part, and one adds the
+#   coarse-grid low-frequency stage we tried first (it hurt). Observed data are simulated on a finer 50 m / 3 ms grid
+#   to avoid the "inverse crime".
 #
 # **External data (disclosed per rule 2.6c):** SEG/EAGE 3D Overthrust velocity model and smoothed initial model
 # (Aminzadeh et al., 1995; release by P. A. Witte, Zenodo record 4252588, CC-BY-4.0), resampled to 50 m in the
@@ -426,14 +428,18 @@ def make_obs(grid, v, wavelet, batch=2, devices=None):
 # * 16 sources (4 x 4, 2.4-2.6 km apart) and 10,201 receivers (every 100 m) at 200 m depth; Ricker wavelet, 2 Hz peak; 4.5 s.
 # * Observed data: simulated on a 50 m / 3 ms grid with the true model. Inversion: 100 m / 6 ms (and 200 m / 12 ms).
 #   Different grids, so the inversion cannot simply replay the operator that made the data.
-# * Baselines: (1) steepest descent with backtracking line search; (2) L-BFGS (history 10, strong-Wolfe line search,
-#   torch.optim.LBFGS). Both on the full band on the 100 m grid. All methods use the same misfit, data, mute above the
-#   receiver depth and velocity bounds [1500, 6500] m/s.
-# * Ours: stage 0 = data and wavelet low-passed at 1.2 Hz on a 200 m grid (8x fewer cells, 2x fewer time steps);
-#   stage 1 = full band on 100 m, starting from the stage-0 update interpolated onto the fine grid. In both stages each
-#   iteration takes one gradient, divides it by the source illumination (diagonal pseudo-Hessian), smooths it with a Gaussian
-#   of a quarter of the shortest wavelength of the stage, normalizes it, and takes a heavy-ball step with a cosine-decayed
-#   step length. A step that raises the misfit by more than 2% is rejected and the step length halved (no line search).
+# * Baselines: (1) steepest descent with backtracking line search (15 iterations; trial points cost a forward run only);
+#   (2) L-BFGS, history 5, Armijo backtracking with quadratic interpolation, first step 100 m/s, at most 300 m/s change
+#   per iteration, 20 misfit+gradient evaluations. (A first version used torch.optim.LBFGS with strong-Wolfe line search;
+#   its trial steps jumped to MAE 1,800 m/s, so we wrote the standard two-loop version.) All methods use the full band on
+#   the 100 m grid, the same misfit, data, mute above the receiver depth and velocity bounds [1500, 6500] m/s.
+# * Ours: the same L-BFGS (same budget, same line search) with a fixed preconditioner as initial inverse Hessian:
+#   P(g) = G_sigma[ g / (I/max(I) + 0.1) ], where I = sum_s sum_t u_s(x,t)^2 is the source illumination from one forward
+#   pass in the starting model (diagonal pseudo-Hessian, damped by 10% of its maximum) and G_sigma is a Gaussian of a
+#   quarter of the shortest wavelength (2179 m/s / 5 Hz / 4 = 109 m, about 1.1 cells). The 1/(I + eps) factor balances
+#   deep and shallow updates; the smoothing removes the source and receiver footprint that L-BFGS otherwise amplifies.
+# * Model error is reported over the whole crop and over the "zone" 0.3-2.5 km deep, the part a 4.5 s, 2 Hz surface survey
+#   can resolve. Robustness runs use 12 evaluations each.
 
 # %%
 
@@ -518,17 +524,22 @@ class Problem:
 VMIN, VMAX = 1500.0, 6500.0
 
 
+ZONE = slice(3, 26)   # depth 0.3-2.5 km on the 100 m grid: the part a 4.5 s surface survey at 2 Hz can resolve
+
+
 class Recorder:
-    def __init__(self, name, vt_eval, eval_fn):
-        self.name, self.vt, self.f = name, vt_eval, eval_fn
+    def __init__(self, name, vt_eval, eval_fn, grads=None):
+        self.name, self.vt, self.f, self.grads = name, vt_eval, eval_fn, grads
         self.t0 = time.time(); self.hist = []
 
     def log(self, v, loss, it, stage=""):
         vv = self.f(v)
         m = metrics(vv, self.vt)
-        m.update(t=time.time() - self.t0, loss=float(loss), it=int(it), stage=stage)
+        mz = metrics(vv[:, :, ZONE], self.vt[:, :, ZONE])
+        m.update(mae_zone=mz['mae'], ssim_zone=mz.get('ssim'), rmse_zone=mz['rmse'])
+        m.update(t=time.time() - self.t0, loss=float(loss), it=int(it), stage=stage, grads=int(self.grads()) if self.grads else None)
         self.hist.append(m)
-        print(f"[{self.name}] {stage} it {it:3d} t {m['t']:7.1f}s loss {loss:.4e} MAE {m['mae']:6.1f} SSIM {m.get('ssim', 0):.4f}", flush=True)
+        print(f"[{self.name}] {stage} it {it:3d} t {m['t']:7.1f}s loss {loss:.4e} MAE {m['mae']:6.1f} SSIM {m.get('ssim', 0):.4f} | zone MAE {m['mae_zone']:6.1f} SSIM {m.get('ssim_zone') or 0:.4f}", flush=True)
 
 
 def run_sd(prob, v0, iters, rec, step0=100.0):
@@ -550,24 +561,55 @@ def run_sd(prob, v0, iters, rec, step0=100.0):
     return v
 
 
-def run_lbfgs(prob, v0, max_evals, rec, first_step=100.0):
-    """Baseline 2: L-BFGS (history 10) with strong-Wolfe line search, torch.optim.LBFGS."""
-    x = (v0 / 1000.0).clone().requires_grad_(True)
-    cache = {}
-    def closure():
-        v = (x.detach() * 1000.0).clamp(VMIN, VMAX)
-        l, g = prob.loss_grad(v)
-        x.grad = (g * 1000.0).to(x.dtype)
-        rec.log(v, l, prob.n_grad, "LBFGS")
-        return torch.tensor(l)
-    # choose lr so that the first trial step changes the model by first_step m/s at most
-    l0, g0 = prob.loss_grad((x.detach() * 1000).clamp(VMIN, VMAX)); prob.n_grad -= 1
-    gk = g0 * 1000.0
-    lr = (first_step / 1000.0) / (min(1.0, 1.0 / float(gk.abs().sum())) * float(gk.abs().max()))
-    opt = torch.optim.LBFGS([x], lr=lr, max_iter=max_evals, max_eval=max_evals, history_size=10,
-                            tolerance_grad=0.0, tolerance_change=0.0, line_search_fn="strong_wolfe")
-    opt.step(closure)
-    return (x.detach() * 1000.0).clamp(VMIN, VMAX)
+def lbfgs_direction(g, S, Y, precond=None):
+    """Two-loop recursion. precond(q) is an optional fixed preconditioner used as the initial inverse Hessian."""
+    q = g.clone(); hist = []
+    for s_, y_ in zip(reversed(S), reversed(Y)):
+        rho = 1.0 / float((y_ * s_).sum()); a = rho * float((s_ * q).sum())
+        q = q - a * y_; hist.append((a, rho))
+    r = precond(q) if precond is not None else q.clone()
+    if S:
+        s_, y_ = S[-1], Y[-1]
+        Hy = precond(y_) if precond is not None else y_
+        r = r * (float((s_ * y_).sum()) / float((y_ * Hy).sum()))
+    for (s_, y_), (a, rho) in zip(zip(S, Y), reversed(hist)):
+        b = rho * float((y_ * r).sum()); r = r + s_ * (a - b)
+    return -r
+
+
+def run_lbfgs(prob, v0, max_grads, rec, precond=None, first_step=100.0, max_step=300.0, m=5, tag="LBFGS", it0=0):
+    """L-BFGS (history m) with Armijo backtracking (quadratic interpolation), bound projection and a cap on the
+    largest velocity change per iteration. Every trial point costs one misfit+gradient evaluation (counted).
+    With precond=None this is the standard baseline; with a preconditioner it is our inner optimizer."""
+    v = v0.clone(); used = 0
+    l, g = prob.loss_grad(v); used += 1
+    rec.log(v, l, it0, tag)
+    S, Y = [], []; k = it0
+    while used < max_grads:
+        d = lbfgs_direction(g, S, Y, precond) * prob.mask
+        gd = float((g * d).sum())
+        if gd >= 0 or not S:                              # first step / safeguard: (preconditioned) steepest descent
+            if gd >= 0: S, Y = [], []
+            d = -(precond(g) if precond is not None else g) * prob.mask
+            d = d * (first_step / (d.abs().max() + 1e-30)); gd = float((g * d).sum())
+        dm = float(d.abs().max())
+        if dm > max_step: d = d * (max_step / dm); gd *= max_step / dm
+        a = 1.0; ok = False
+        while used < max_grads:
+            vt = (v + a * d).clamp(VMIN, VMAX)
+            lt, gt = prob.loss_grad(vt); used += 1
+            if lt <= l + 1e-4 * a * gd:
+                ok = True; break
+            a = min(0.5 * a, max(0.1 * a, -gd * a * a / (2.0 * (lt - l - gd * a))))
+        if not ok:
+            break
+        s_, y_ = vt - v, gt - g
+        if float((s_ * y_).sum()) > 1e-12:
+            S.append(s_); Y.append(y_)
+            if len(S) > m: S.pop(0); Y.pop(0)
+        v, l, g = vt, lt, gt; k += 1
+        rec.log(v, l, k, tag)
+    return v, k
 
 
 def gauss_smooth(g, sigma):
@@ -582,41 +624,31 @@ def gauss_smooth(g, sigma):
     return x[0, 0]
 
 
-def run_ours(stages, v0_100, rec, precond=True, smooth=True, beta=0.5):
-    """Ours: frequency-matched multigrid + illumination-preconditioned, wavelength-smoothed,
-    normalized heavy-ball steps (one gradient per iteration, no line search).
-    stages: list of dict(prob, iters, step0, fpeak, coarse(bool))."""
-    v100 = v0_100.clone()
-    it_total = 0
+def run_ours(stages, v0_100, rec, precond=True, smooth=True, eps=0.1):
+    """Ours: frequency-matched multigrid continuation + illumination-preconditioned L-BFGS.
+    stages: list of dict(prob, grads, fpeak, coarse(bool)). A coarse stage works on the 200 m grid with data low-passed
+    so that the grid still has >= 4.5 points per shortest wavelength; its update is interpolated onto the 100 m model.
+    Preconditioner (fixed per stage): divide by the source illumination sum_s sum_t u_s^2 plus eps * its maximum
+    (diagonal pseudo-Hessian, Shin et al. 2001), then smooth with a Gaussian of a quarter of the stage's shortest wavelength."""
+    v100 = v0_100.clone(); it = 0
     for si, st in enumerate(stages):
         prob = st["prob"]; coarse = st["coarse"]
         vbase = to200(v100) if coarse else v100
-        v = vbase.clone()
-        lam = 2179.0 / st["fpeak"]                    # shortest wavelength of the stage (m)
+        lam = 2179.0 / st["fpeak"]
         sigma = (0.25 * lam / prob.g.dx) if smooth else 0.0
+        Pd = None
         if precond:
-            ill = prob.illumination(v)
-            ill = ill / ill.max()
-            P = 1.0 / (ill + 1e-3)
-        mom = torch.zeros_like(v); step0 = st["step0"]
-        compose = (lambda w: (v100 + to100(w - vbase, v100.shape)).clamp(VMIN, VMAX)) if coarse else (lambda w: w)
-        l, g = prob.loss_grad(v)
-        rec.log(compose(v), l, it_total, f"S{si}")
-        for k in range(st["iters"]):
-            d = g * P if precond else g
-            d = gauss_smooth(d, sigma) * prob.mask
-            d = d / (d.abs().max() + 1e-30)
-            mom = beta * mom + d
-            step = step0 * (0.2 + 0.8 * 0.5 * (1 + math.cos(math.pi * k / max(1, st["iters"]))))
-            vn = (v - step * mom / (mom.abs().max() + 1e-30)).clamp(VMIN, VMAX)
-            ln, gn = prob.loss_grad(vn)
-            it_total += 1
-            if ln > 1.02 * l:               # safeguard: reject, halve the step, reset momentum
-                step0 *= 0.5; mom.zero_()
-            else:
-                v, l, g = vn, ln, gn
-            rec.log(compose(v), l, it_total, f"S{si}")
+            ill = prob.illumination(vbase); ill = ill / ill.max()
+            Pd = 1.0 / (ill + eps); Pd = Pd / Pd.max()
+        def Pop(q, Pd=Pd, sigma=sigma, mask=prob.mask):
+            r = q * Pd if Pd is not None else q
+            return gauss_smooth(r, sigma) * mask
+        use = Pop if (precond or smooth) else None
         if coarse:
+            r0 = rec.f; rec.f = lambda w, vb=vbase, v1=v100: r0((v1 + to100(w - vb, v1.shape)).clamp(VMIN, VMAX))
+        v, it = run_lbfgs(prob, vbase, st["grads"], rec, precond=use, tag=f"S{si}", it0=it)
+        if coarse:
+            rec.f = r0
             v100 = (v100 + to100(v - vbase, v100.shape)).clamp(VMIN, VMAX)
         else:
             v100 = v
@@ -677,7 +709,7 @@ def problems(dobs, vt100):
     p100l = Problem(G100, d100l, wavelet(G100, FC1), vt100, DEVS, batch=8, ck=32)
     return p100, p200, p100l
 
-IT = dict(sd=2, lb=3, s0=2, s1=2) if (TINY or SMOKE) else dict(sd=4, lb=6, s0=6, s1=4) if QUICK else dict(sd=15, lb=25, s0=30, s1=15)
+IT = dict(sd=2, lb=3, s0=3, s1=2, rb=2) if (TINY or SMOKE) else dict(sd=6, lb=8, s0=6, s1=8, rb=6) if QUICK else dict(sd=15, lb=20, s0=12, s1=20, rb=12)
 RES = {}
 def save():
     json.dump({k: v for k, v in RES.items()}, open(os.path.join(OUT, 'histories.json'), 'w'))
@@ -691,23 +723,28 @@ def run(name, crop='A', init='published', snr=None, method='ours', **kw):
     dobs = get_obs(crop) if snr is None else add_noise(get_obs(crop), snr)
     p100, p200, p100l = problems(dobs, vt100)
     v0 = torch.tensor(vi100).to(DEVS[0])
-    rec = Recorder(name, vt100, lambda v: v.detach().cpu().numpy())
+    rec = Recorder(name, vt100, lambda v: v.detach().cpu().numpy(), grads=lambda: p100.n_grad + p100l.n_grad)
     for d in DEVS: torch.cuda.reset_peak_memory_stats(d) if d.type == 'cuda' else None
     t = time.time()
     try:
+        if 'budget' in kw:
+            IT_SAVE = dict(IT); IT['lb'] = IT['s1'] = kw['budget']
         if method == 'sd':
             v = run_sd(p100, v0, IT['sd'], rec)
         elif method == 'lbfgs':
-            v = run_lbfgs(p100, v0, IT['lb'], rec)
+            v, _ = run_lbfgs(p100, v0, IT['lb'], rec)
         else:
-            mg = kw.get('multigrid', True); fc = kw.get('freq', True)
+            mg = kw.get('multigrid', True); fc = kw.get('freq', False)
             st = []
             if fc:
-                st.append(dict(prob=p200 if mg else p100l, iters=IT['s0'], step0=150.0, fpeak=FC1, coarse=mg))
-            st.append(dict(prob=p100, iters=IT['s1'] if fc else IT['s0'], step0=60.0 if fc else 100.0, fpeak=F0 * 2.5, coarse=False))
-            v = run_ours(st, v0, rec, precond=kw.get('precond', True), smooth=kw.get('precond', True))
+                st.append(dict(prob=p200 if mg else p100l, grads=IT['s0'], fpeak=FC1, coarse=mg))
+            st.append(dict(prob=p100, grads=IT['s1'] if fc else IT['lb'], fpeak=F0 * 2.5, coarse=False))
+            v = run_ours(st, v0, rec, precond=kw.get('precond', True), smooth=kw.get('smooth', True), eps=kw.get('eps', 0.1))
     except Exception as e:
         print('FAILED', name, repr(e)); RES[name] = dict(error=repr(e)); save(); return
+    finally:
+        if 'budget' in kw:
+            IT.update(IT_SAVE)
     vf = v.detach().cpu().numpy()
     RES[name] = dict(crop=crop, init=init, snr=snr, method=method, kw=kw, seconds=time.time() - t,
                      final=metrics(vf, vt100), start=metrics(vi100, vt100), hist=rec.hist,
@@ -724,17 +761,17 @@ def run(name, crop='A', init='published', snr=None, method='ours', **kw):
 run('SD', method='sd')
 run('LBFGS', method='lbfgs')
 run('Ours', method='ours')
-run('Ours-no-multigrid', method='ours', multigrid=False)
-run('Ours-no-freq-continuation', method='ours', freq=False)
-run('Ours-no-precond', method='ours', precond=False)
+run('Ours-no-illumination', method='ours', precond=False)        # smoothing only
+run('Ours-no-smoothing', method='ours', smooth=False)           # illumination only
+run('Ours+200m-low-freq-stage', method='ours', freq=True)       # the coarse low-frequency stage we tried first (negative result)
 
 # %% [markdown]
 # ### B4. Robustness: other parts of the model, noisy data, a 1D starting model
 
 # %%
-for nm, kw in (('B', dict(crop='B')), ('C', dict(crop='C')), ('noise10dB', dict(snr=10)), ('noise0dB', dict(snr=0)), ('init1D', dict(init='1d'))):
-    run(f'Ours-{nm}', method='ours', **kw)
-    run(f'LBFGS-{nm}', method='lbfgs', **kw)
+for nm, kw in (('B', dict(crop='B')), ('noise10dB', dict(snr=10)), ('init1D', dict(init='1d'))):
+    run(f'Ours-{nm}', method='ours', budget=IT['rb'], **kw)
+    run(f'LBFGS-{nm}', method='lbfgs', budget=IT['rb'], **kw)
 
 # %% [markdown]
 # ### B5. Memory and scalability of the gradient
@@ -769,7 +806,7 @@ NUM['memory'] = MEM
 # ## Results: figures, tables and numbers.json
 
 # %%
-COL = {'SD': '#9aa0a6', 'LBFGS': '#5f6368', 'Ours': '#1a73e8', 'Ours-no-multigrid': '#7baaf7', 'Ours-no-freq-continuation': '#e8710a', 'Ours-no-precond': '#a142f4'}
+COL = {'SD': '#9aa0a6', 'LBFGS': '#5f6368', 'Ours': '#1a73e8', 'Ours-no-illumination': '#7baaf7', 'Ours-no-smoothing': '#a142f4', 'Ours+200m-low-freq-stage': '#e8710a'}
 _, VT100A, VI100A = crop_models('A')
 names = [n for n in ('SD', 'LBFGS', 'Ours') if n in RES and 'final' in RES[n]]
 show_slices([VT100A, VI100A] + [np.load(os.path.join(OUT, f'model_{n}.npy')) for n in names],
@@ -792,13 +829,16 @@ for n, r in RES.items():
         rows.append(dict(run=n, crop=r['crop'], init=r['init'], snr_db=r['snr'], minutes=round(r['seconds'] / 60, 2),
                          grads100=r['n_grad100'] + r['n_grad100_lowpass'], fwd100=r['n_fwd100'], grads200=r['n_grad200'],
                          mae_start=round(r['start']['mae'], 1), mae=round(r['final']['mae'], 1), rmse=round(r['final']['rmse'], 1),
-                         ssim_start=round(r['start']['ssim'], 4), ssim=round(r['final']['ssim'], 4), peak_gb=round(r['peak_mem_gb'] or 0, 2)))
+                         ssim_start=round(r['start']['ssim'], 4), ssim=round(r['final']['ssim'], 4),
+                         mae_zone_start=round(r['hist'][0]['mae_zone'], 1), mae_zone=round(r['hist'][-1]['mae_zone'], 1),
+                         ssim_zone_start=round(r['hist'][0]['ssim_zone'], 4), ssim_zone=round(r['hist'][-1]['ssim_zone'], 4),
+                         peak_gb=round(r['peak_mem_gb'] or 0, 2)))
 import pandas as pd
 TAB = pd.DataFrame(rows); print(TAB.to_string(index=False)); TAB.to_csv(os.path.join(OUT, 'results_table.csv'), index=False)
 NUM['B_table'] = rows
 
-conds = ['', '-B', '-C', '-noise10dB', '-noise0dB', '-init1D']
-lab = ['A clean', 'crop B', 'crop C', 'A, SNR 10 dB', 'A, SNR 0 dB', 'A, 1D start']
+conds = ['', '-B', '-noise10dB', '-init1D']
+lab = ['A clean (20 grads)', 'crop B (12)', 'A, SNR 10 dB (12)', 'A, 1D start (12)']
 fig, ax = plt.subplots(1, 2, figsize=(12, 4), constrained_layout=True)
 xs = np.arange(len(conds)); w = 0.38
 for k, (m, c) in enumerate((('LBFGS', '#5f6368'), ('Ours', '#1a73e8'))):
@@ -818,15 +858,27 @@ def first_reach(h, target):
         if r['mae'] <= target: return r['t']
     return None
 if all(n in RES and 'final' in RES[n] for n in ('LBFGS', 'Ours', 'SD')):
-    tgt = RES['LBFGS']['final']['mae']
-    tr = first_reach(RES['Ours']['hist'], tgt)
-    NUM['headline'] = dict(lbfgs_final_mae=tgt, lbfgs_minutes=RES['LBFGS']['seconds'] / 60, sd_final_mae=RES['SD']['final']['mae'], sd_minutes=RES['SD']['seconds'] / 60,
-                           ours_final_mae=RES['Ours']['final']['mae'], ours_minutes=RES['Ours']['seconds'] / 60,
-                           ours_minutes_to_reach_lbfgs_final=None if tr is None else tr / 60,
-                           speedup_to_lbfgs_error=None if tr is None else RES['LBFGS']['seconds'] / tr,
-                           start_mae=RES['Ours']['start']['mae'], ours_ssim=RES['Ours']['final']['ssim'], lbfgs_ssim=RES['LBFGS']['final']['ssim'],
-                           sd_ssim=RES['SD']['final']['ssim'], start_ssim=RES['Ours']['start']['ssim'])
-    print(json.dumps(NUM['headline'], indent=1))
+    HL = {}
+    for b in ('SD', 'LBFGS'):
+        for key in ('mae', 'mae_zone'):
+            tgt = RES[b]['hist'][-1][key]
+            tr = next((r['t'] for r in RES['Ours']['hist'] if r[key] <= tgt), None)
+            HL[f'{b}_{key}_final'] = tgt
+            HL[f'ours_seconds_to_{b}_{key}'] = tr
+            HL[f'speedup_vs_{b}_{key}'] = None if tr is None else RES[b]['seconds'] / tr
+    for n in ('SD', 'LBFGS', 'Ours'):
+        HL[n] = dict(seconds=RES[n]['seconds'], grads100=RES[n]['n_grad100'], fwd100=RES[n]['n_fwd100'], start=RES[n]['start'], final=RES[n]['final'],
+                     zone_start=dict(mae=RES[n]['hist'][0]['mae_zone'], ssim=RES[n]['hist'][0]['ssim_zone']), zone_final=dict(mae=RES[n]['hist'][-1]['mae_zone'], ssim=RES[n]['hist'][-1]['ssim_zone']),
+                     loss_start=RES[n]['hist'][0]['loss'], loss_final=RES[n]['hist'][-1]['loss'])
+    NUM['headline'] = HL
+    print(json.dumps(HL, indent=1, default=str))
+# cover image for the writeup (560 x 280 px): truth vs velocity recovered from the competition wavefield, depth 2 km
+fig, ax = plt.subplots(1, 2, figsize=(5.6, 2.8), dpi=100)
+fig.subplots_adjust(0, 0, 1, 1, wspace=0.02)
+for a_, v, t in ((ax[0], VT_A, 'SEG/EAGE truth'), (ax[1], V_AHI, 'recovered from the wavefield')):
+    a_.imshow(v[:, :, 40].T, cmap='viridis', vmin=2200, vmax=6000, origin='upper'); a_.set_axis_off()
+    a_.text(8, 30, t, color='white', fontsize=10, weight='bold')
+fig.savefig(os.path.join(OUT, 'cover.png'), dpi=100); plt.close(fig)
 json.dump(NUM, open(os.path.join(OUT, 'numbers.json'), 'w'), indent=1, default=str)
 print('wrote', os.path.join(OUT, 'numbers.json'))
 
